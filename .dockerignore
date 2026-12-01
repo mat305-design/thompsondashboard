@@ -1,0 +1,13 @@
+node_modules
+**/node_modules
+data
+.wrangler
+**/.wrangler
+web/dist
+.git
+.dev.vars
+**/.dev.vars
+.env
+.env.*
+**/.env
+**/.env.*

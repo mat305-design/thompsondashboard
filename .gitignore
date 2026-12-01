@@ -1,0 +1,12 @@
+node_modules
+dist/
+data/
+.wrangler/
+.dev.vars
+*.db
+data-fresh/
+.claude/
+web/dist-demo/
+graphify-out/
+.env
+.env.*

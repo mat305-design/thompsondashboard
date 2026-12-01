@@ -1,0 +1,987 @@
+import FamilyAnnouncements from './FamilyAnnouncements.tsx'
+// Board view: the calendar as a family bulletin board - clock + weather, today, the week ahead,
+// what's due, chores, a rotating picture and a quote or fact. Read-mostly; rows open the same
+// things they do elsewhere (an event's detail sheet, the list, the chores tab).
+import { boardListTiles } from './listSections.ts'
+import { Children, isValidElement, Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useHashParam } from './hashQuery.ts'
+import { useBoardMeasure } from './useBoardMeasure.ts'
+import { createPortal } from 'react-dom'
+import { api } from './api.ts'
+import { useApp } from './AppContext.tsx'
+import type { Board as BoardData, Milestone, EventInstance, List, Member, OnlineTidbits, Redemption, SnapshotEvent, TimedChore } from './types.ts'
+import { rewardsOn } from './types.ts'
+import { zonedParts } from './date.ts'
+import { LoadError } from './a11y.tsx'
+import { dedupeEvents } from './dayLayout.ts'
+import { formatTime } from './timeFormat.ts'
+import { isLate } from './choreDay.ts'
+import { durationLabel } from './timers.ts'
+import { intlLocale, msg, t, tn } from './i18n.ts'
+import { useDeviceAppearance } from './useTheme.ts'
+import { fitPicture, useSlideshowPictures } from './Screensaver.tsx'
+import { boardSources, nightFieldsFor } from './saverSources.ts'
+import { tidbitCardTitle, tidbitCards, tidbitFor, tidbitQuery, tidbitSlot, type Tidbit } from './tidbits.ts'
+import { BirthdayRow, ItemRow, dayName } from './Snapshot.tsx'
+import PrepToday from './PrepToday.tsx'
+import TodaysMeals from './TodaysMeals.tsx'
+import { boardGoals } from './tempCheck.ts'
+import { TakeNowTile, useDueDoses, useTakeNowSlot } from './TakeNow.tsx'
+import Sheet from './Sheet.tsx'
+import GetStarted from './GetStarted.tsx'
+import GetStuffDone from './GetStuffDone.tsx'
+import { usePollSlot } from './Polls.tsx'
+import { useLateChoresSlot } from './LateChores.tsx'
+import { BasketIcon, CartIcon } from './icons.tsx'
+import { boardAreas, boardChores, boardFixed, boardShort, castFit, boardItems, moreLabel, pollHost, rowsThatFit, slotLayout, tidbitCardsThatFit, chipFit, type ChipFit, tileChips, tileColumns, todayOrder, chipWords, withTimedChores, stripFit } from './boardFit.ts'
+import { columnRows, type BoardCardSpec, cardOn, layoutAreas, layoutFor, type BoardCardId, type CardDensity } from './boardLayout.ts'
+import { leadOf, leadText } from './leadTime.ts'
+import { onMinute } from './minuteTick.ts'
+import { clockTimeZone } from './timezone.ts'
+import { Face } from './Face'
+import { ChoreTimerButton } from './ChoreTimer.tsx'
+import { useUpkeepDue } from './Upkeep.tsx'
+import { useTripGlance } from './tripGlance.tsx'
+import { dueLabel } from './upkeep.ts'
+import RoutineHomeIndicator from './RoutineHomeIndicator.tsx'
+import { useHomeRoutine } from './useHomeRoutine.ts'
+import { routineHomeMembers } from './routineHome.ts'
+
+const REFRESH_MS = 10 * 60_000
+// Auto shows the full Chores and Due soon cards only on a board this big (CSS px); smaller boards get the count tiles.
+const FULL_W = 1600, FULL_H = 900
+const noop = () => {}
+
+function Avatar({ m }: { m: Pick<Member, 'name' | 'color' | 'avatar' | 'picture'> }) {
+  return <Face m={m} className="board-avatar" />
+}
+
+/** A card's text size in a layout (boardLayout.ts), as a class. */
+const densityClass = (d: CardDensity | undefined) => d && d !== 'normal' ? ` board-density-${d}` : ''
+
+function fitCastBoard(el: HTMLElement) {
+  const current = Number(el.style.getPropertyValue('--board-fit')) || 1
+  const z = castFit(el.clientHeight, el.scrollHeight, current)
+  if (z !== current) el.style.setProperty('--board-fit', String(z))
+}
+
+/** Cast two-column custom layouts share height within each column, so the clock's minimum height cannot
+ * inflate a tip in another column. Unplaced children are sheets, which keep their normal owner. */
+function BoardGrid({ columns, compact, style, children }: {
+  columns?: BoardCardSpec[][]; compact: ReadonlySet<string>; style: React.CSSProperties; children: React.ReactNode
+}) {
+  if (!columns) return <div className="board" style={style}>{children}</div>
+  const slots = new Map<string, React.ReactNode>(), sheets: React.ReactNode[] = []
+  Children.toArray(children).forEach(child => {
+    if (!isValidElement<{ area?: string; 'data-board-area'?: string }>(child)) return
+    const area = child.props.area ?? child.props['data-board-area']
+    if (area) slots.set(area, child); else sheets.push(child)
+  })
+  const tiles = slots.get('tiles')
+  return <div className="board board-custom-columns" style={{ ...style, gridTemplateAreas: 'none', gridTemplateRows: tiles ? 'auto minmax(0, 1fr)' : 'minmax(0, 1fr)' }}>
+    {tiles}
+    {columns.map((col, i) => <div className="board-custom-column" key={i} style={{ gridColumn: i + 1, gridRow: tiles ? 2 : 1, gridTemplateRows: columnRows(col, compact) }}>
+      {col.map(c => slots.get(c.id))}
+    </div>)}
+    {sheets}
+  </div>
+}
+
+/** `foot`: something right under the rows that always shows (the "in Today" slot), taking its space from them. */
+function Card({ title, area, link, density, foot, what, rows, children }: { title: string; area: string; link?: React.ReactNode; density?: CardDensity; foot?: React.ReactNode; what?: [string, string]; rows?: string; children: React.ReactNode }) {
+  return (
+    <section className={`board-card board-${area}${densityClass(density)}`} aria-label={title}>
+      <h3 className="snap-heading">{title}{link}</h3>
+      <FitBody title={title} what={what} rows={rows}>{children}</FitBody>
+      {foot}
+    </section>
+  )
+}
+
+const ROWS = '.snap-list > li, .snap-day-heading'
+const MEALS: [string, string] = [msg('{n} meal'), msg('{n} meals')] // Today's meals' More button: "4 meals"
+const MORE_SPACE = 50 // the More button (44px) and the gap above it
+/** A card's body that shows the rows that fit its space and a "+3 more" button for the rest, which
+ *  opens the whole card in a sheet. Only a wall or tablet Board gives a card a fixed space; on a phone
+ *  the card grows to its rows, so everything fits and nothing is cut. */
+function FitBody({ title, rows = ROWS, bodyClass = 'board-body', head, what, children }: { title: string; rows?: string; bodyClass?: string; head?: React.ReactNode; what?: [string, string]; children: React.ReactNode }) {
+  const wrap = useRef<HTMLDivElement>(null)
+  const body = useRef<HTMLDivElement>(null)
+  const [more, setMore] = useState<string | null>(null)
+  const [none, setNone] = useState(false) // no row fits: `head` shows above "+3 more"
+  const [open, setOpen] = useState(false)
+  const fit = useCallback(() => {
+    const w = wrap.current, b = body.current
+    if (!w || !b) return
+    // Filler rows (.board-filler: Today's other chores) only take room that's left: never More.
+    const fillers = [...b.querySelectorAll<HTMLElement>('.board-filler')]
+    const els = [...b.querySelectorAll<HTMLElement>(rows)].filter(e => !e.matches('.board-filler'))
+    const days = [...b.querySelectorAll<HTMLElement>('.board-day')]
+    for (const e of [...els, ...days, ...fillers]) e.hidden = false
+    // Measure without the last fit's heading and More button: they change the wrap's height, so the
+    // next fit would undo this one, flipping every frame (rowsThatFit already leaves room for More).
+    const extras = ([...w.children] as HTMLElement[]).filter(c => c !== b && !c.hidden)
+    for (const e of extras) e.hidden = true
+    const top = b.getBoundingClientRect().top
+    const info = els.map(e => ({ bottom: e.getBoundingClientRect().bottom - top, heading: e.matches('.snap-day-heading') }))
+    const fill = fillers.map(e => e.getBoundingClientRect().bottom - top)
+    // A card with bigger or smaller text is zoomed: measure the space as drawn, like the rows.
+    const box = w.getBoundingClientRect(), scale = w.clientHeight ? box.height / w.clientHeight : 1
+    for (const e of extras) e.hidden = false
+    // On the fixed board, rows that would sit under the add button (Calendar.tsx) go to More instead.
+    const fab = w.closest('[data-fixed]') && document.querySelector('.fab')?.getBoundingClientRect()
+    const under = fab && fab.left < box.right && fab.right > box.left && fab.top < box.bottom
+    const space = under ? Math.max(0, fab.top - 8 - box.top) : box.height
+    // The More button sits at the left, so beside the add button when there's room for it there.
+    const beside = under && fab.left - box.left >= 160 * scale ? box.height - space : 0
+    const shown = rowsThatFit(info, space, Math.max(0, MORE_SPACE * scale - beside))
+    els.forEach((e, i) => { e.hidden = i >= shown })
+    fillers.forEach((e, i) => { e.hidden = shown < els.length || fill[i] > space })
+    for (const d of days) d.hidden = !!d.querySelector('.snap-day-heading[hidden]') // a day whose rows all went
+    setMore(shown < els.length ? moreLabel(info, shown, what) : null)
+    setNone(shown === 0 && els.length > 0)
+  }, [rows, what])
+  useBoardMeasure(wrap, fit, children)
+  return (
+    <div ref={wrap} className="board-fit">
+      <div ref={body} className={bodyClass}>{children}</div>
+      {none && head}
+      {more && <button className="btn btn-secondary board-more" aria-haspopup="dialog" onClick={() => setOpen(true)}>{more}</button>}
+      {open && <Sheet title={title} onClose={() => setOpen(false)}><div className="board-sheet">{children}</div></Sheet>}
+    </div>
+  )
+}
+
+/** One thing in a card's "in Today" slot: shown whole (`full`), as one tappable row (`row`), or as a
+ *  small chip sharing one line with the others when space is very tight (`chip`: its icon, then a
+ *  `.board-slot-chip-short` count and a `.board-slot-chip-long` one in words, used when they fit: boardFit.ts chipWords). All plain elements
+ *  (their sheets live with their owner), since they're also drawn unseen to measure. */
+type SlotItem = { key: string; full: React.ReactNode; row: React.ReactNode; chip: React.ReactNode }
+
+/** The "in Today" slot at the foot of a Board card (Today; Coming up or a strip above the cards for a
+ *  poll without Today): the small things about today (Take now, today's chores, what's due today, an
+ *  open poll), in that order. The card's own rows come first; each item gets at least its row, always
+ *  shown, and goes whole when the room left allows (boardFit.ts slotLayout), so nothing is clipped and
+ *  no other card is squeezed. Every item and its row is drawn unseen too, to know their heights.
+ *  `fixed`: the Board shares out the screen's height (the three-column wall or tablet board). */
+function TodaySlot({ fixed, items }: { fixed: boolean; items: SlotItem[] }) {
+  const ref = useRef<HTMLDivElement>(null)
+  const card = useRef<HTMLElement | null>(null)
+  const [whole, setWhole] = useState('') // '1' per item shown whole, or 'chips' ('words': chips with their words)
+  const measure = useCallback(() => {
+    const el = ref.current, fit = el?.parentElement?.querySelector<HTMLElement>(':scope > .board-fit')
+    const unseen = el?.querySelector<HTMLElement>(':scope > .board-slot-measure')
+    card.current = el?.parentElement ?? card.current
+    if (!el || !fit || !unseen || !fixed) { setWhole(''); if (card.current) card.current.style.minHeight = ''; return }
+    // The card's rows at full length: FitBody may have hidden some, shown just to measure and hidden
+    // again before anything paints. All measured as drawn, since a card with bigger text is zoomed.
+    const body = fit.firstElementChild as HTMLElement
+    const cut = [...body.querySelectorAll<HTMLElement>('[hidden]')]
+    for (const e of cut) e.hidden = false
+    const top = body.getBoundingClientRect().top
+    const scale = fit.clientHeight ? fit.getBoundingClientRect().height / fit.clientHeight : 1
+    const rows = Math.max(0, ...[...body.children].map(c => c.getBoundingClientRect().bottom - top))
+    // What the card needs to show its first one and two rows (and More, when more are left).
+    const own = [...body.querySelectorAll<HTMLElement>(ROWS)].filter(e => !e.matches('.snap-day-heading')).map(e => e.getBoundingClientRect().bottom - top)
+    const keep = (k: number) => own.length <= k ? rows : own[k - 1] + MORE_SPACE * scale
+    for (const e of cut) e.hidden = true
+    const [chipRow, wordRow] = [...unseen.querySelectorAll<HTMLElement>(':scope > .board-slot-chips')]
+    const hs = [...unseen.children].filter(c => !c.matches('.board-slot-chips')).map(c => c.getBoundingClientRect().height)
+    const chips = chipRow.getBoundingClientRect().height, wordsH = wordRow.getBoundingClientRect().height
+    const sizes = Array.from({ length: hs.length / 2 }, (_, i) => ({ full: hs[2 * i], row: hs[2 * i + 1] }))
+    // The rows don't stretch (the slot follows them), so their space is the card's, under its heading.
+    const c = el.parentElement!, box = c.getBoundingClientRect(), padBottom = parseFloat(getComputedStyle(c).paddingBottom)
+    const space = box.bottom - padBottom * scale - fit.getBoundingClientRect().top
+    const how = slotLayout({ fixed, rows, space, items: sizes, chips, keep: [keep(1), keep(2)] })
+    const words = how.chips && chipWords(chips, wordsH, space, keep(1))
+    setWhole(how.chips ? (words ? 'words' : 'chips') : how.whole.map(b => b ? '1' : '0').join(''))
+    // Never too short for that: the card's rows grow (a grid row grows to a minimum only as a length).
+    c.style.minHeight = `${Math.ceil((top - box.top + how.need + (words ? wordsH - chips : 0)) / scale + padBottom)}px`
+  }, [fixed])
+  useBoardMeasure(ref, measure, items, fixed && items.length > 0)
+  if (!items.length) return null
+  return (
+    <div ref={ref} className="board-slot">
+      {whole === 'chips' || whole === 'words' ? <div className={`board-slot-item board-slot-chips ${whole === 'words' ? 'board-slot-words' : ''}`}>{items.map(it => <Fragment key={it.key}>{it.chip}</Fragment>)}</div>
+        : items.map((it, i) => <div key={it.key} className="board-slot-item">{whole[i] === '1' ? it.full : it.row}</div>)}
+      <div className="board-slot-measure" aria-hidden="true" inert>
+        {items.map(it => [<div key={`${it.key}:full`} className="board-slot-item">{it.full}</div>, <div key={`${it.key}:row`} className="board-slot-item">{it.row}</div>])}
+        <div className="board-slot-item board-slot-chips">{items.map(it => <Fragment key={it.key}>{it.chip}</Fragment>)}</div>
+        <div className="board-slot-item board-slot-chips board-slot-words">{items.map(it => <Fragment key={it.key}>{it.chip}</Fragment>)}</div>
+      </div>
+    </div>
+  )
+}
+
+/** The wall or tablet Board's "Today at a glance" strip above the cards: today's slot items as chips
+ *  with their words, on one line (boardFit.ts stripFit). The ones that don't fit go behind a "+N more"
+ *  chip that opens them whole in a sheet. Every chip is drawn unseen too, at its own width, to measure. */
+function StatusStrip({ items }: { items: SlotItem[] }) {
+  const ref = useRef<HTMLDivElement>(null)
+  const [shown, setShown] = useState<boolean[]>([])
+  const [open, setOpen] = useState(false)
+  const measure = useCallback(() => {
+    const el = ref.current, unseen = el?.querySelector<HTMLElement>(':scope > .board-status-measure')
+    if (!el || !unseen) return
+    const [more, ...chips] = [...unseen.children].map(c => c.getBoundingClientRect().width)
+    setShown(stripFit(chips, el.getBoundingClientRect().width, more, 8))
+  }, [])
+  useBoardMeasure(ref, measure, items)
+  const fits = items.map((_, i) => shown[i] ?? true), rest = items.filter((_, i) => !fits[i])
+  // A tap on something in the sheet goes where it leads (a list, a poll's sheet), so this one closes.
+  const leave = (e: React.MouseEvent) => { if ((e.target as HTMLElement).closest('a, button')) setOpen(false) }
+  return (
+    <div ref={ref} className="board-status board-slot-words" role="group" aria-label={t('Today at a glance')}>
+      {items.filter((_, i) => fits[i]).map(it => <span key={it.key} className="board-status-item">{it.chip}</span>)}
+      {rest.length > 0 && <button type="button" className="board-slot-chip board-status-more" aria-haspopup="dialog" onClick={() => setOpen(true)}>{t('+{n} more', { n: rest.length })}</button>}
+      <div className="board-status-measure board-slot-words" aria-hidden="true" inert>
+        <span className="board-slot-chip board-status-more">{t('+{n} more', { n: items.length })}</span>
+        {items.map(it => <span key={it.key} className="board-status-item">{it.chip}</span>)}
+      </div>
+      {open && <Sheet title={t('Today at a glance')} onClose={() => setOpen(false)}>
+        <div className="board-sheet board-slot" onClickCapture={leave}>{rest.map(it => <div key={it.key} className="board-slot-item">{it.full}</div>)}</div>
+      </Sheet>}
+    </div>
+  )
+}
+
+type CountTile = { key: string; href: string; icon: React.ReactNode; name: string; value: string; count: string }
+
+/** The Board's one or two count tiles as chips on the toolbar (`host`, boardFit.ts tileChips): with
+ *  their names when they all fit whole, else each its icon and count, else (a phone on its side at a
+ *  large text size) the toolbar's Polls and Outings buttons drop to their icons too, else (a narrow
+ *  portrait tablet) the chips take a row of their own (boardFit.ts chipFit). */
+function ToolbarChips({ host, tiles }: { host: HTMLElement | null | undefined; tiles: CountTile[] }) {
+  const [fit, setFit] = useState<ChipFit>('names')
+  const text = tiles.map(t => t.name + t.count).join()
+  useLayoutEffect(() => {
+    const bar = host?.parentElement
+    if (!host || !bar) return
+    // A hidden name or button word still measures its text as scrollWidth. A chip's gaps are 6px with
+    // its name, 3px without (styles.css .board-chip), and a button's word sits 8px from its icon.
+    const check = () => {
+      const chips = [...host.querySelectorAll<HTMLElement>('.board-chip')].map(c => {
+        const n = c.querySelector<HTMLElement>('.board-chip-name')
+        const named = !!n && n.clientWidth > 0
+        return { full: c.offsetWidth + (n && !named ? n.scrollWidth + 6 : 0), short: c.offsetWidth - (n && named ? n.clientWidth + 6 : 0) }
+      })
+      // The toolbar buttons' words: Polls' and Outings' (both .polls-btn-label).
+      const words = [...bar.querySelectorAll<HTMLElement>('.polls-btn-label')]
+      const was = (bar.dataset.chips ?? 'names') as ChipFit
+      // On their own row, the room is what the toolbar row's other items leave.
+      const gap = parseFloat(getComputedStyle(bar).columnGap) || 8
+      const others = [...bar.children].filter(c => c !== host && (c as HTMLElement).offsetWidth > 0) as HTMLElement[]
+      const row = was === 'wrap' ? bar.clientWidth - parseFloat(getComputedStyle(bar).paddingLeft) * 2 - others.reduce((n, c) => n + c.offsetWidth + gap, 0) : host.clientWidth
+      const next = chipFit(chips.map(c => c.full), chips.map(c => c.short), row, words.reduce((n, w) => n + w.scrollWidth + 8, 0), was)
+      if (next === 'tight' || next === 'wrap') bar.dataset.chips = next; else delete bar.dataset.chips
+      setFit(next === 'wrap' ? chipFit(chips.map(c => c.full), chips.map(c => c.short), host.clientWidth, 0) : next)
+    }
+    check()
+    const ro = new ResizeObserver(check)
+    ro.observe(host)
+    return () => { ro.disconnect(); delete bar.dataset.chips }
+  }, [host, text])
+  const names = fit === 'names'
+  return host && createPortal(tiles.map(t => (
+    <a key={t.key} className={`btn btn-secondary board-chip ${names ? '' : 'board-chip-short'}`} href={t.href} aria-label={`${t.name}: ${t.value}`}>
+      <span aria-hidden="true" className="board-chip-icon">{t.icon}</span><span aria-hidden="true" className="board-chip-name">{t.name}</span><span aria-hidden="true" className="board-chip-count">{t.count}</span>
+    </a>
+  )), host)
+}
+
+/** `show`: the calendar's member/category filter, so a focused display's board matches its calendar.
+ *  `chipHost`: a spot on the toolbar for one or two count tiles as chips (boardFit.ts tileChips). */
+export default function Board({ show, onTap, chipHost }: { show: (e: EventInstance) => boolean; onTap: (e: EventInstance) => void; chipHost?: HTMLElement | null }) {
+  const { settings, members, refreshTick, selectedMemberId, focusMemberId, focusShowsShared, parentDevice, meMemberId } = useApp()
+  const kidDevice = !parentDevice && !!meMemberId && members.find(m => m.id === meMemberId)?.grownUp === false
+  const device = useDeviceAppearance()
+  const upkeepDue = useUpkeepDue() // Home upkeep jobs late or due soon, shown in Due soon
+  const travel = useTripGlance() // who's away today, and a trip under way or coming soon
+  const tz = settings.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone
+  const [now, setNow] = useState(() => new Date())
+  const [tick, setTick] = useState(0)
+  useEffect(() => {
+    const stopClock = onMinute(() => setNow(new Date()))
+    const refresh = setInterval(() => setTick(t => t + 1), REFRESH_MS)
+    return () => { stopClock(); clearInterval(refresh) }
+  }, [])
+  const [data, setData] = useState<BoardData | null>(null)
+  const [error, setError] = useState(false)
+  useEffect(() => {
+    let canceled = false
+    api.getBoard(7)
+      .then(b => { if (!canceled) { setData(b); setError(false) } })
+      .catch(() => { if (!canceled) setError(true) }) // keep showing the last board, if any
+    return () => { canceled = true }
+  }, [refreshTick, tick])
+  // For the tiles: grocery lists' open items and reward requests waiting for a parent.
+  const f = settings.features
+  const routineRows = useHomeRoutine(f.chores ? routineHomeMembers(members, parentDevice, meMemberId, selectedMemberId, focusMemberId) : [], refreshTick).filter(row => row.state.enabled)
+  const rewards = rewardsOn(settings)
+  const [lists, setLists] = useState<List[]>([])
+  const [earlierOpen, setEarlierOpen] = useState(false) // Today's events that are over, in a sheet
+  const [doing, setDoing] = useHashParam('gsd') // the Checklist card's list, in Get stuff done (in the link: back after a reload)
+  const [milestones, setMilestones] = useState<Milestone[]>([])
+  const [redemptions, setRedemptions] = useState<Redemption[]>([])
+  useEffect(() => {
+    let canceled = false
+    if (f.lists) api.getLists().then(l => { if (!canceled) setLists(l) }).catch(() => { /* keep the last count */ })
+    if (rewards) api.getMilestones().then(rows => { if (!canceled) setMilestones(rows) }).catch(() => {})
+    if (rewards) api.getRedemptions({ status: 'pending' }).then(r => { if (!canceled) setRedemptions(r) }).catch(() => { /* likewise */ })
+    return () => { canceled = true }
+  }, [refreshTick, tick, f.lists, rewards])
+  // Auto: measure the board to decide between full lists and counts.
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const [big, setBig] = useState(false)
+  const [roomFor, setRoomFor] = useState(1) // tidbit cards
+  const [boardW, setBoardW] = useState(0)
+  const [fixed, setFixed] = useState(false) // the three-column board that shares out the screen's height (styles.css)
+  const [short, setShort] = useState(false)
+  const cast = !!device.cast
+  const loaded = !!data
+  const meds = useDueDoses()
+  const medsSlot = useTakeNowSlot(meds)
+  const pollSlot = usePollSlot()
+  const lateSlot = useLateChoresSlot(data && f.chores ? boardChores(data.overdueChores ?? [], selectedMemberId, focusMemberId, focusShowsShared) : [])
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el) return
+    const ro = new ResizeObserver(([e]) => {
+      setBig(e.contentRect.width >= FULL_W && e.contentRect.height >= FULL_H)
+      const fixed = boardFixed(e.contentRect.width, matchMedia('(min-height: 640px)').matches, cast)
+      setRoomFor(tidbitCardsThatFit(e.contentRect.width, e.contentRect.height, fixed))
+      setBoardW(e.contentRect.width)
+      setShort(boardShort(e.contentRect.height))
+      setFixed(fixed)
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [loaded, cast])
+  // The clock is never squeezed on the fixed board: it's as tall as the time, date and weather it
+  // shows (the forecast only where styles.css has room for it), and the other cards give up the space.
+  // A grid row grows to an item's minimum only when it's a length, so it's measured.
+  const clockRef = useRef<HTMLElement>(null)
+  useLayoutEffect(() => {
+    const c = clockRef.current
+    if (!c) return
+    const set = () => {
+      const box = c.getBoundingClientRect(), scale = c.offsetHeight ? box.height / c.offsetHeight : 1
+      const bottom = Math.max(0, ...[...c.children].map(e => e.getBoundingClientRect().bottom - box.top))
+      c.style.minHeight = fixed && bottom ? `${Math.ceil(bottom / scale + parseFloat(getComputedStyle(c).paddingBottom))}px` : ''
+    }
+    set()
+    const ro = new ResizeObserver(set)
+    for (const e of c.children) ro.observe(e)
+    return () => ro.disconnect()
+  }, [fixed, loaded, data?.weather, device.boardLayout, device.boardCustom])
+  // Cast fitting can resize its own cards. Keep the current scale on those notifications; only
+  // start at full size again when the available space or appearance changes, otherwise wrapping
+  // and the Today slot can send the board back and forth between two sizes without settling.
+  useLayoutEffect(() => {
+    const el = scrollRef.current, host = el?.parentElement
+    if (!el || !host) return
+    el.style.removeProperty('--board-fit')
+    if (!cast || !fixed) return
+    // Observe the unscaled host, not the board whose dimensions our own zoom changes.
+    let width = host.clientWidth, height = host.clientHeight
+    const space = new ResizeObserver(() => {
+      if (width === host.clientWidth && height === host.clientHeight) return
+      width = host.clientWidth; height = host.clientHeight
+      el.style.removeProperty('--board-fit')
+      fitCastBoard(el)
+    })
+    space.observe(host)
+    return () => space.disconnect()
+  }, [cast, fixed, loaded, device, settings])
+  // Reattach after rendering: a quote can rotate or a feature can add a card without resizing its
+  // column. Measure those new children at the existing scale, without restarting the fitting loop.
+  useLayoutEffect(() => {
+    const el = scrollRef.current
+    if (!el || !cast || !fixed) return
+    fitCastBoard(el)
+    const ro = new ResizeObserver(() => fitCastBoard(el))
+    for (const e of el.querySelectorAll(':scope > *, :scope > .board > *, :scope > .board > .board-custom-column > *')) ro.observe(e)
+    return () => ro.disconnect()
+  })
+
+  const p = zonedParts(now.toISOString(), tz)
+  // Tidbit cards: the family's one (Settings → Quotes & facts) or this device's own (Settings →
+  // This display). Online sources are fetched when the day or the choice changes: the family's
+  // with no params, as before, and each own card with its sources and categories (one at a time,
+  // so a free API isn't asked twice at once). Keyed by query; '' is the family's.
+  const own = !!device.tidbitCards?.length
+  // A layout (Settings -> This display -> Board layout) places its cards itself; the default arrangement
+  // takes as many quote cards as the screen has room for.
+  const layout = layoutFor(device.boardLayout, device.boardCustom, settings.boardPresets ?? [])
+  const placed = new Set(layout?.columns.flat().map(c => c.id))
+  const cards = tidbitCards(settings.tidbits, device.tidbitCards).slice(0, layout ? 3 : roomFor)
+  const queries = [...new Set(cards.map(c => tidbitQuery(c) === null ? null : own ? tidbitQuery(c)! : ''))].filter((q): q is string => q !== null)
+  const dayKey = `${p.year}-${p.month}-${p.day}`
+  const [online, setOnline] = useState<Record<string, OnlineTidbits>>({})
+  useEffect(() => {
+    let canceled = false
+    void (async () => {
+      for (const q of queries) {
+        try {
+          const t = await api.getTidbits(q || undefined)
+          if (canceled) return
+          setOnline(o => ({ ...o, [q]: t }))
+        } catch { /* offline: the built-in lists fill in */ }
+      }
+    })()
+    return () => { canceled = true }
+  }, [dayKey, queries.join('|')]) // eslint-disable-line react-hooks/exhaustive-deps
+  const slot = tidbitSlot(p.hour, p.minute, !!device.lowStim)
+  const tidbits = cards.map((c, i) => {
+    const q = tidbitQuery(c)
+    return tidbitFor(new Date(p.year, p.month - 1, p.day), slot, c, q === null ? null : online[own ? q : ''] ?? null, i)
+  })
+  const tidbitAreas = ['tidbit', 'tidbit2', 'tidbit3']
+
+  if (!data) return error ? <LoadError what="the board" onRetry={() => setTick(n => n + 1)} /> : null
+  const byId = new Map(members.map(m => [m.id, m]))
+  const today = data.today
+  const events = dedupeEvents(data.events).filter(show) // each event once, as on Calendar
+  const w = data.weather
+  const wToday = w?.days.find(d => d.date === today)
+  const booksDue = data.booksDue ?? [] // an older server sends none
+  const later = [...new Set([...events.map(e => e.date), ...data.birthdays.map(b => b.date), ...booksDue.map(b => b.date)])].filter(d => d > today).sort()
+  // A borrowed library book due back that day (overdue ones stay on today); opens the library.
+  const bookRows = (d: string) => booksDue.filter(b => b.date === d).map(b => (
+    <li key={`book:${b.id}`} className={`board-book-due ${b.overdue ? 'lib-overdue' : ''}`}><a href="#/trackers/library"><span aria-hidden="true">📚</span> {b.overdue ? t('Return {title} to {from} (overdue)', { title: b.title, from: b.borrowedFrom }) : t('Return {title} to {from}', { title: b.title, from: b.borrowedFrom })}</a></li>
+  ))
+
+  // Due soon and reward requests follow who's shown, like the chores below (a kid's device: only theirs).
+  const items = boardItems(data.items, lists, selectedMemberId, focusMemberId, focusShowsShared)
+  const rewardRequests = boardChores(redemptions, selectedMemberId, focusMemberId, focusShowsShared).length
+  const full = device.boardLists === 'full' || (device.boardLists !== 'counts' && big)
+  const listTiles = boardListTiles(lists.filter(l => !focusMemberId || l.memberIds.includes(focusMemberId) || (focusShowsShared && !l.memberIds.length)))
+  // Take now shows whenever doses are due, Full lists too: then it's the tiles row's only tile (after the clock on a phone).
+  // In a layout, the Chores and Due soon tiles stand in for their cards when those aren't placed.
+  const choresTile = f.chores && (layout ? !placed.has('chores') : !full), dueTile = f.lists && (layout ? !placed.has('due') : !full)
+  // The tiles about today (Take now, Chores, Due soon) move into Today's slot when the Board shows Today
+  // (and the tiles at all: a layout without them, like Kids, keeps them off).
+  const todayOn = !layout || placed.has('today')
+  const todayTiles = todayOn && (!layout || layout.tiles)
+  const tiles = [
+    !todayTiles && meds.doses.length > 0 && 'meds', !todayTiles && choresTile && 'chores', !todayTiles && dueTile && 'due', ...(f.lists ? listTiles.map(t => t.type) : []), rewards && rewardRequests > 0 && 'rewards',
+  ].filter((t): t is string => !!t)
+  // One or two of them (Groceries, Rewards) go on the toolbar as chips rather than stretch across a row.
+  const chips = tileChips(tiles, !!chipHost)
+  // On the wall or tablet board with today's slot on, the count tiles join it in the strip above the cards (StatusStrip).
+  const tilesInStrip = fixed && todayTiles && tiles.length > 0 && !chips
+  // Whose chores count: a kid's device (or a picked person) sees only theirs, like the Chores tab.
+  const chores = boardChores(data.chores, selectedMemberId, focusMemberId, focusShowsShared)
+  // Saving for a reward: shown on the person's chores row, or a row of its own when they have no chores today.
+  const goalsOnly = !rewards ? [] : members.filter(m => m.rewardGoal && (!selectedMemberId || m.id === selectedMemberId) && !chores.some(c => c.memberId === m.id))
+  // What can show at all: a feature that's off, or a quote card with nothing to say, takes its card away.
+  // The picture card stays with family photos off: Google Photos or nature pictures (saverSources.ts).
+  // The Checklist card: its list, else the first reusable one; gone (or none), the card goes too.
+  const checklistId = layout?.columns.flat().find(c => c.id === 'checklist')?.listId
+  const checklist = lists.find(l => l.id === checklistId) ?? (checklistId ? undefined : lists.find(l => l.kind === 'reusable'))
+  const can = (a: BoardCardId | 'tiles') => a === 'tiles' ? tiles.length > 0 && !chips && !tilesInStrip : !cardOn(a, f) ? false
+    : a === 'checklist' ? !!checklist : tidbitAreas.includes(a) ? !!tidbits[tidbitAreas.indexOf(a)] : true
+  const custom = layout && layoutAreas(layout, can)
+  const shown = custom ? custom.shown : ['clock', 'tiles', 'today', 'meals', 'photo', 'coming', 'due', 'chores', ...tidbitAreas].filter(a =>
+    a === 'due' ? f.lists && full : a === 'chores' ? f.chores && full : can(a as BoardCardId | 'tiles'))
+  const has = (a: string) => shown.includes(a)
+  const dense = (a: string) => custom?.density.get(a)
+  const choresLeft = chores.reduce((n, c) => n + c.remaining, 0)
+  // Chores with a start time or a timer are rows of their own on Today (withTimedChores), so its
+  // summary counts the rest; the Chores card and tiles still count them all.
+  const timed = boardChores(data.timedChores ?? [], selectedMemberId, focusMemberId, focusShowsShared)
+  const rest = (list: typeof chores, school: boolean) => list.map(c => {
+    const own = timed.filter(t => t.memberId === c.memberId && !!t.school === school)
+    return { ...c, remaining: c.remaining - own.filter(t => !t.done).length, total: c.total - own.length }
+  }).filter(c => c.total > 0)
+  // Schoolwork is counted on its own (it opens School); the timed ones are Today's rows like chores.
+  const restWork = rest(boardChores(data.schoolwork ?? [], selectedMemberId, focusMemberId, focusShowsShared), true)
+  const workLeft = restWork.reduce((n, c) => n + c.remaining, 0)
+  const workText = workLeft ? t('{n} left today', { n: workLeft }) : t('All done ✓')
+  const restChores = !timed.length ? chores : rest(chores, false)
+  const restLeft = restChores.reduce((n, c) => n + c.remaining, 0)
+  const overdue = items.filter(i => i.overdue).length
+  const dueWeek = items.filter(i => !i.overdue && i.dueDate).length
+  // Upkeep jobs follow who's shown like the rest: theirs, and nobody's when shared ones show.
+  const upkeep = upkeepDue.filter(j => !focusMemberId || j.memberId === focusMemberId || (focusShowsShared && !j.memberId))
+  const dueToday = items.filter(i => i.overdue || i.dueDate === today)
+  const dueLater = items.filter(i => !i.overdue && i.dueDate && i.dueDate > today).length
+  const dueSummary = [overdue > 0 && t('{n} overdue', { n: overdue }), dueToday.length - overdue > 0 && t('{n} due today', { n: dueToday.length - overdue }), dueLater > 0 && t('{n} later this week', { n: dueLater })].filter(Boolean).join(' · ')
+  const people = (list: typeof chores) => list.length > 0 && <span className="board-tile-people">
+    {list.map(c => (
+      <span key={c.memberId ?? 'anyone'} className={`board-tile-person ${c.remaining ? '' : 'done'}`} aria-label={`${c.name ?? t('Anyone')}: ${c.remaining ? t('{n} left', { n: c.remaining }) : t('done')}`}>
+        <Avatar m={{ name: c.name ?? t('Anyone'), color: c.color ?? 'var(--bg)', avatar: c.avatar ?? '⭐', picture: c.memberId ? byId.get(c.memberId)?.picture : null }} />
+        <span aria-hidden="true">{c.remaining || '✓'}</span>
+      </span>
+    ))}
+  </span>
+  const choresPeople = people(restChores)
+  const choresText = restLeft ? t('{n} left today', { n: restLeft }) : t('All done ✓')
+  // Saving-for goals, short ("Leo 🍦 18/50"), on the compact chores line and tile too: the full Chores
+  // card has them on each person's row, but a 1080p wall gets the line, and the kids' goal belongs on the wall.
+  const goals = !rewards ? [] : members.filter(m => m.rewardGoal && (!selectedMemberId || m.id === selectedMemberId) && (!focusMemberId || m.id === focusMemberId))
+  const goalsText = goals.map(m => `${m.name} ${m.rewardGoal!.emoji ?? '🎁'} ${m.balance >= m.rewardGoal!.cost ? t('Ready!') : `${Math.max(0, m.balance)}/${m.rewardGoal!.cost}`}`).join(' · ')
+  const goalsShort = goals.map(m => `${m.rewardGoal!.emoji ?? '🎁'} ${m.balance >= m.rewardGoal!.cost ? '✓' : `${Math.max(0, m.balance)}/${m.rewardGoal!.cost}`}`).join(' ')
+  const goalsSaid = goals.map(m => `${m.name} ${goalText(m)!.label}`).join(', ')
+  const milestoneLines = !rewards ? [] : milestones.flatMap(m => m.members.filter(p => !p.givenAt && (!selectedMemberId || p.memberId === selectedMemberId) && (!focusMemberId || p.memberId === focusMemberId)).map(p => t('{name}: {milestone} · {progress}', { name: byId.get(p.memberId)?.name ?? t('Someone'), milestone: m.title, progress: p.earnedAt ? t('Earned!') : t('{have} of {target}', { have: p.progress, target: m.target }) }))).slice(0, 2)
+  const milestonesChip = <a className="board-slot-chip" href="#/rewards" aria-label={t('Reward milestones')}><span aria-hidden="true">🏅</span><span className="board-slot-chip-text">{t('Milestones')}</span></a>
+  const milestonesLink = milestoneLines.length > 0 && <a className="board-slot-row" href="#/rewards"><span aria-hidden="true">🏅</span><span className="board-slot-row-text">{t('Reward milestones: {progress}', { progress: milestoneLines.join(' · ') })}</span></a>
+  const goalsLine = goals.length > 0 && <span className="board-goal-chips" aria-hidden="true">🎯 {goalsText}</span>
+  const choresName = timed.length ? t('Other chores') : t('Chores')
+  const upkeepLate = upkeep.filter(j => j.status === 'overdue').length
+  const upkeepSummary = upkeepLate ? tn(upkeepLate, '{n} upkeep job late', '{n} upkeep jobs late') : tn(upkeep.length, '{n} upkeep job due soon', '{n} upkeep jobs due soon')
+  const upkeepRow = <a className="board-slot-row" href="#/upkeep"><span aria-hidden="true">🔧</span><span className={`board-slot-row-text ${upkeepLate ? 'snap-overdue' : ''}`}>{upkeepSummary}</span></a>
+  const dueRow = <a className="board-slot-row" href="#/lists"><span aria-hidden="true">📝</span><span className="board-slot-row-text">{dueSummary}</span></a>
+  // Today's slot, in order: Take now, today's chores, what's due today (the week's still a tap away), an open poll.
+  const todaySlot = [
+    todayTiles && medsSlot.item,
+    todayTiles && choresTile && restChores.length > 0 && {
+      key: 'chores',
+      chip: <a className="board-slot-chip" href="#/chores" aria-label={`${choresName}: ${choresText}`}><span aria-hidden="true">✅</span><span aria-hidden="true" className="board-slot-chip-text board-slot-chip-short">{restLeft || '✓'}</span><span aria-hidden="true" className="board-slot-chip-text board-slot-chip-long">{!restLeft ? t('All done') : tn(restLeft, '{n} chore', '{n} chores')}</span></a>,
+      row: <a className="board-slot-row" href="#/chores" aria-label={`${choresName}: ${choresText}`}><span aria-hidden="true">✅</span><span className="board-slot-row-text">{choresName} · {choresText}</span></a>,
+      full: <a className="board-slot-full" href="#/chores"><span className="board-slot-head"><span aria-hidden="true">✅</span>{choresName} · {choresText}</span>{choresPeople}</a>,
+    },
+    todayTiles && choresTile && restWork.length > 0 && {
+      key: 'schoolwork',
+      chip: <a className="board-slot-chip" href="#/school" aria-label={`${t('Schoolwork')}: ${workText}`}><span aria-hidden="true">🎒</span><span aria-hidden="true" className="board-slot-chip-text board-slot-chip-short">{workLeft || '✓'}</span><span aria-hidden="true" className="board-slot-chip-text board-slot-chip-long">{!workLeft ? t('Schoolwork done') : tn(workLeft, '{n} schoolwork', '{n} schoolwork')}</span></a>,
+      row: <a className="board-slot-row" href="#/school" aria-label={`${t('Schoolwork')}: ${workText}`}><span aria-hidden="true">🎒</span><span className="board-slot-row-text">{t('Schoolwork')} · {workText}</span></a>,
+      full: <a className="board-slot-full" href="#/school"><span className="board-slot-head"><span aria-hidden="true">🎒</span>{t('Schoolwork')} · {workText}</span>{people(restWork)}</a>,
+    },
+    todayTiles && choresTile && lateSlot.item,
+    // Each kid's free time on its own, so a long one goes behind +N on its own (StatusStrip).
+    ...(todayTiles && choresTile ? routineRows.map(row => ({
+      key: `routine:${row.id}`,
+      chip: <RoutineHomeIndicator rows={[row]} parent={parentDevice} chip />,
+      row: <RoutineHomeIndicator rows={[row]} parent={parentDevice} />,
+      full: <RoutineHomeIndicator rows={[row]} parent={parentDevice} />,
+    })) : []),
+    // Right after the chores: what the kids are saving for, at every size the full Chores card isn't on.
+    todayTiles && choresTile && goals.length > 0 && {
+      key: 'goals',
+      chip: <a className="board-slot-chip" href="#/rewards" aria-label={`Saving for: ${goalsSaid}`}><span aria-hidden="true">🎯</span><span aria-hidden="true" className="board-slot-chip-text board-slot-chip-short">{goalsShort}</span><span aria-hidden="true" className="board-slot-chip-text board-slot-chip-long">{goalsText}</span></a>,
+      row: <a className="board-slot-row" href="#/rewards" aria-label={`Saving for: ${goalsSaid}`}><span aria-hidden="true">🎯</span><span className="board-slot-row-text" aria-hidden="true">{goalsText}</span></a>,
+      full: <a className="board-slot-row" href="#/rewards" aria-label={`Saving for: ${goalsSaid}`}><span aria-hidden="true">🎯</span><span className="board-slot-row-text" aria-hidden="true">{goalsText}</span></a>,
+    },
+    todayTiles && choresTile && milestoneLines.length > 0 && { key: 'milestones', chip: milestonesChip, row: milestonesLink, full: milestonesLink },
+    todayTiles && dueTile && items.length > 0 && dueSummary && {
+      key: 'due',
+      chip: <a className="board-slot-chip" href="#/lists" aria-label={t('Due: {summary}', { summary: dueSummary })}><span aria-hidden="true">📝</span><span aria-hidden="true" className={`board-slot-chip-text board-slot-chip-short ${overdue ? 'snap-overdue' : ''}`}>{dueToday.length || dueLater}</span><span aria-hidden="true" className={`board-slot-chip-text board-slot-chip-long ${overdue ? 'snap-overdue' : ''}`}>{overdue && overdue === dueToday.length ? tn(overdue, '{n} to-do overdue', '{n} to-dos overdue') : dueToday.length ? tn(dueToday.length, '{n} to-do due', '{n} to-dos due') : tn(dueLater, '{n} to-do due soon', '{n} to-dos due soon')}</span></a>,
+      row: dueRow,
+      full: !dueToday.length ? dueRow : <div className="board-slot-due">
+        <a className="board-slot-head board-slot-head-link" href="#/lists"><span aria-hidden="true">📝</span>{t('Due today')}<span className="board-slot-row-meta">{dueLater > 0 ? t('{n} later this week ›', { n: dueLater }) : t('All lists ›')}</span></a>
+        <ul className="snap-list">{dueToday.map(i => <ItemRow key={i.id} i={i} today={today} close={noop} />)}</ul>
+      </div>,
+    },
+    // Home upkeep jobs late or due soon (Upkeep.tsx), after the to-dos: a count that opens Upkeep.
+    todayTiles && dueTile && upkeep.length > 0 && {
+      key: 'upkeep',
+      chip: <a className="board-slot-chip" href="#/upkeep" aria-label={upkeepSummary}><span aria-hidden="true">🔧</span><span aria-hidden="true" className={`board-slot-chip-text board-slot-chip-short ${upkeepLate ? 'snap-overdue' : ''}`}>{upkeep.length}</span><span aria-hidden="true" className={`board-slot-chip-text board-slot-chip-long ${upkeepLate ? 'snap-overdue' : ''}`}>{upkeepSummary}</span></a>,
+      row: upkeepRow,
+      full: upkeepRow,
+    },
+    f.meals && !!data.mealKitCount && {
+      key: 'meal-kits',
+      chip: <a className="board-slot-chip" href="#/meals"><span aria-hidden="true">📦</span><span className="board-slot-chip-text">{tn(data.mealKitCount, '{n} meal ready to cook', '{n} meals ready to cook')}</span></a>,
+      row: <a className="board-slot-chip" href="#/meals">📦 {tn(data.mealKitCount, '{n} meal ready to cook', '{n} meals ready to cook')}</a>,
+      full: <a className="board-slot-chip" href="#/meals">📦 {tn(data.mealKitCount, '{n} meal ready to cook', '{n} meals ready to cook')}</a>,
+    },
+    // Who's away and a trip that's close (tripGlance.tsx): after the day's own things.
+    ...(todayTiles ? travel : []),
+    pollHost(shown) === 'today' && pollSlot.item,
+  ].filter(Boolean) as SlotItem[]
+  // Without Today, an open poll goes to the foot of Coming up, else a slim strip above the cards; the
+  // other tiles stay in the tile row.
+  const pollAlone = pollHost(shown) !== 'today' && pollSlot.item ? [pollSlot.item] : []
+
+  // Groceries, and Shopping while a Shopping list has something on it (one list opens it, several the
+  // Lists page), and reward requests: a tile each, or a chip on the toolbar.
+  const countTiles: CountTile[] = [
+    ...listTiles.filter(t => tiles.includes(t.type)).map(({ type, lists: ls, open }) => {
+      const Icon = type === 'groceries' ? BasketIcon : CartIcon
+      return {
+        key: type, href: ls.length === 1 ? `#/lists/${encodeURIComponent(ls[0].id)}` : '#/lists',
+        icon: ls.length === 1 && ls[0].emoji ? <span className="emoji-plate" aria-hidden="true">{ls[0].emoji}</span> : <Icon width={16} height={16} aria-hidden="true" />,
+        name: ls.length === 1 ? ls[0].name : type === 'groceries' ? t('Groceries') : t('Shopping'),
+        value: open ? t('{n} on the list', { n: open }) : t('Nothing needed'), count: open ? `${open}` : '✓',
+      }
+    }),
+    ...(tiles.includes('rewards') ? [{ key: 'rewards', href: '#/rewards', icon: <span aria-hidden="true">🎁 </span>, name: t('Rewards'), value: t('{n} waiting', { n: rewardRequests }), count: `${rewardRequests}` }] : []),
+  ]
+
+  // On a wall or tablet board, today's slot is one strip of chips above the cards (with the count
+  // tiles too when the board fits the screen), so Today keeps its height for the day's events; a
+  // phone keeps the slot at Today's foot.
+  const stripItems: SlotItem[] = [...todaySlot, ...(tilesInStrip ? countTiles : []).map(c => {
+    const row = <a className="board-slot-row" href={c.href} aria-label={`${c.name}: ${c.value}`}>{c.icon}<span className="board-slot-row-text" aria-hidden="true">{c.name} · {c.value}</span></a>
+    return { key: c.key, row, full: row, chip: <a className="board-slot-chip" href={c.href} aria-label={`${c.name}: ${c.value}`}>{c.icon}<span aria-hidden="true" className="board-slot-chip-text board-slot-chip-long">{c.name}</span><span aria-hidden="true" className="board-slot-chip-text">{c.count}</span></a> }
+  })]
+  const slotStrip = (fixed || boardW >= 700) && stripItems.length > 0
+  return (
+    <div className="board-scroll" ref={scrollRef} data-fixed={fixed || undefined}>
+      <ToolbarChips host={chips ? chipHost : null} tiles={countTiles} />
+      <FamilyAnnouncements />
+      <GetStarted />
+      {pollHost(shown) === 'strip' && pollAlone.length > 0 && <div className="board-polls"><TodaySlot fixed={false} items={pollAlone} /></div>}
+      {slotStrip && <div className="board-polls"><StatusStrip items={stripItems} /></div>}
+      {medsSlot.sheets}{pollSlot.sheets}{lateSlot.sheets}
+      <BoardGrid columns={cast && fixed && custom?.columns.length === 2 ? custom.columns : undefined}
+        compact={new Set(cast && short ? tidbitAreas.filter((_, i) => tidbits[i] && tidbits[i]?.kind !== 'trivia') : [])}
+        style={custom ? custom.style : boardAreas(shown, short)}>
+        {has('tiles') && (
+          <nav data-board-area="tiles" className="board-tiles" aria-label={t('At a glance')} style={{ '--tile-cols': tileColumns(boardW, tiles.length) } as React.CSSProperties}>
+            {tiles.includes('meds') && <TakeNowTile {...meds} />}
+            {tiles.includes('chores') && (
+              <div className="board-chore-tile-stack"><a className="board-tile" href="#/chores">
+                <span className="board-tile-label">✅ {t('Chores')}</span>
+                <span className="board-tile-value">{choresLeft ? t('{n} left today', { n: choresLeft }) : chores.length ? t('All done ✓') : t('None today')}</span>
+                {goalsLine}{goalsSaid && <span className="sr-only">{goalsSaid}</span>}
+                {chores.length > 0 && (
+                  <span className="board-tile-people">
+                    {chores.map(c => (
+                      <span key={c.memberId ?? 'anyone'} className={`board-tile-person ${c.remaining ? '' : 'done'}`} aria-label={`${c.name ?? t('Anyone')}: ${c.remaining ? t('{n} left', { n: c.remaining }) : t('done')}`}>
+                        <Avatar m={{ name: c.name ?? t('Anyone'), color: c.color ?? 'var(--bg)', avatar: c.avatar ?? '⭐', picture: c.memberId ? byId.get(c.memberId)?.picture : null }} />
+                        <span aria-hidden="true">{c.remaining || '✓'}</span>
+                      </span>
+                    ))}
+                  </span>
+                )}
+              </a>{lateSlot.item?.row}<RoutineHomeIndicator rows={routineRows} parent={parentDevice} /></div>
+            )}
+            {tiles.includes('due') && (
+              <a className="board-tile" href="#/lists">
+                <span className="board-tile-label">📝 {t('Due soon')}</span>
+                <span className="board-tile-value">
+                  {!overdue && !dueWeek && !upkeep.length ? t('All caught up') : <>{overdue > 0 && <span className="snap-overdue">{t('{n} overdue', { n: overdue })}</span>}{overdue > 0 && dueWeek > 0 && ' · '}{dueWeek > 0 && <span>{t('{n} due this week', { n: dueWeek })}</span>}{upkeep.length > 0 && <span>{(overdue || dueWeek) ? ' · ' : ''}🔧 {tn(upkeep.length, '{n} upkeep job', '{n} upkeep jobs')}</span>}</>}
+                </span>
+              </a>
+            )}
+            {countTiles.map(t => (
+              <a key={t.key} className="board-tile" href={t.href}>
+                <span className="board-tile-label">{t.icon}{t.name}</span>
+                <span className="board-tile-value">{t.value}</span>
+              </a>
+            ))}
+          </nav>
+        )}
+        {has('clock') && <section data-board-area="clock" ref={clockRef} className={`board-card board-clock${densityClass(dense('clock'))}`} aria-label={t('Time and weather')}>
+          {/* A phone puts today's weather beside the time (styles.css); everywhere else it stacks below. */}
+          <div className="board-clock-top">
+            <div className="board-clock-when">
+              <div className="board-time">{formatTime(now, clockTimeZone(tz, device))}</div>
+              <div className="board-date">{new Intl.DateTimeFormat(intlLocale(), { weekday: 'long', month: 'long', day: 'numeric', timeZone: clockTimeZone(tz, device) }).format(now)}</div>
+            </div>
+            {w && (
+              <div className="board-weather" role="group" aria-label={t('Weather in {place}', { place: w.location })}>
+                <div className="board-wx-where snap-dim">{w.location}</div>
+                <div className="board-weather-now">
+                  {w.now && <><span className="board-wx-now"><span className="board-wx-emoji board-wx-big" aria-hidden="true">{w.now.emoji}</span><strong className="board-wx-temp">{w.now.temp}°</strong></span> <span className="board-wx-text">{w.now.text}</span></>}
+                  {wToday && <span className="snap-dim board-wx-range"><span className="board-wx-sep" aria-hidden="true"> · </span><span className="board-wx-unit"><span className="sr-only">{t('high')} </span>{wToday.high}° / <span className="sr-only">{t('low')} </span>{wToday.low}°</span>{wToday.rainChance ? <><span className="board-wx-sep" aria-hidden="true"> ·</span> <span className="board-wx-unit">💧{wToday.rainChance}%</span></> : ''}</span>}
+                </div>
+              </div>
+            )}
+          </div>
+          {w && (
+            <ul className="board-forecast" aria-label={t('Forecast')}>
+              {w.days.filter(d => d.date > today).slice(0, 4).map(d => (
+                <li key={d.date}>
+                  <span className="board-forecast-day">{dayName(d.date, { weekday: 'short' })}</span>
+                  <span className="board-wx-emoji" aria-hidden="true">{d.emoji}</span>
+                  <span className="sr-only">{d.text}, </span>
+                  <span>{d.high}° <span className="snap-dim">{d.low}°</span></span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>}
+
+        {has('today') && <Card title={t('Today')} area="today" density={dense('today')} foot={!slotStrip && <TodaySlot fixed={fixed} items={todaySlot} />}>
+          {(() => {
+            const bdays = data.birthdays.filter(b => b.date === today)
+            const todays = todayOrder(events.filter(e => e.date === today), now.getTime())
+            // Temp check goals, for the people who chose to show theirs.
+            const goals = !f.checkIns ? [] : boardGoals(members, focusMemberId, { selected: selectedMemberId, kidDevice }).map(m => (
+              <li key={`goal:${m.id}`} className="board-goal-line"><Avatar m={m} /><span><span className="sr-only">{t("{name}'s goal:", { name: m.name })} </span>🎯 {m.todayGoal}</span></li>
+            ))
+            const books = bookRows(today)
+            // Chores with a start time or a timer, among the events by time (boardFit.ts withTimedChores).
+            const startOf = (e: SnapshotEvent) => { const z = zonedParts(e.start, tz); return e.allDay || `${z.year}-${String(z.month).padStart(2, '0')}-${String(z.day).padStart(2, '0')}` < today ? -1 : z.hour * 60 + z.minute }
+            const rows = withTimedChores(todays.shown, startOf, timed)
+            // Room left on a wall or tablet goes to today's other chores and schoolwork (FitBody: only what fits).
+            const others = boardChores(data.otherChores ?? [], selectedMemberId, focusMemberId, focusShowsShared)
+            if (!bdays.length && !rows.length && !todays.earlier.length && !books.length && !(fixed && others.length)) return <>{goals.length > 0 && <ul className="snap-list">{goals}</ul>}<p className="snap-empty">{t('Nothing on the calendar today.')}</p></>
+            return (
+              <ul className="snap-list">
+                {goals}
+                {bdays.map(b => <BirthdayRow key={`${b.memberId ?? b.eventId}`} b={b} you="" close={noop} />)}
+                {books}
+                {rows.map(r => 'event' in r
+                  ? <EventLine key={`${r.event.id}:${r.event.start}`} e={r.event} tz={tz} byId={byId} onTap={onTap} />
+                  : <ChoreLine key={`chore:${r.chore.id}`} c={r.chore} who={byId.get(r.chore.memberId ?? selectedMemberId ?? '')} />)}
+                {todays.earlier.length > 0 && <li><button className="snap-row board-earlier" aria-haspopup="dialog" onClick={() => setEarlierOpen(true)}>
+                  {tn(todays.earlier.length, '{n} event earlier today', '{n} events earlier today')}<span aria-hidden="true"> ›</span>
+                </button></li>}
+                {fixed && others.map(c => <ChoreLine key={`other:${c.id}`} c={c} who={byId.get(c.memberId ?? selectedMemberId ?? '')} filler />)}
+              </ul>
+            )
+          })()}
+        </Card>}
+
+        {earlierOpen && <Sheet title={t('Earlier today')} onClose={() => setEarlierOpen(false)}>
+          <ul className="snap-list board-sheet">{todayOrder(events.filter(e => e.date === today), now.getTime()).earlier.map(e =>
+            <EventLine key={`${e.id}:${e.start}`} e={e} tz={tz} byId={byId} onTap={ev => { setEarlierOpen(false); onTap(ev) }} past />)}</ul>
+        </Sheet>}
+
+        {has('meals') && <Card title={t('Today’s meals')} area="meals" density={dense('meals')} what={MEALS} rows=".prep-today-row, .snap-list > li"><PrepToday date={today} compact /><TodaysMeals now={now} meals={data.meals.filter(m => m.date === today)} /></Card>}
+
+        {has('coming') && <Card title={t('Coming up')} area="coming" density={dense('coming')} foot={pollHost(shown) === 'coming' && <TodaySlot fixed={fixed} items={pollAlone} />}>
+          {later.length === 0 ? <p className="snap-empty">{t('Nothing planned this week.')}</p> : later.map(d => {
+            const wd = w?.days.find(x => x.date === d)
+            const label = dayName(d, { weekday: 'long', month: 'short', day: 'numeric' })
+            return (
+              <section key={d} className="board-day" aria-label={label}>
+                <h4 className="snap-heading snap-day-heading">
+                  <span>{label}</span>
+                  {wd && <span className="snap-day-weather"><span aria-hidden="true">{wd.emoji}</span><span className="sr-only">{wd.text}, </span> {wd.high}°/{wd.low}°</span>}
+                </h4>
+                <ul className="snap-list">
+                  {data.birthdays.filter(b => b.date === d).map(b => <BirthdayRow key={`${b.memberId ?? b.eventId}`} b={b} you="" close={noop} />)}
+                  {bookRows(d)}
+                  {events.filter(e => e.date === d).map(e => <EventLine key={`${e.id}:${e.start}`} e={e} tz={tz} byId={byId} onTap={onTap} />)}
+                </ul>
+              </section>
+            )
+          })}
+        </Card>}
+
+        {has('due') && <Card title={t('Due soon')} area="due" density={dense('due')}>
+          {upkeep.length > 0 && <ul className="snap-list board-upkeep">{upkeep.map(j => (
+            <li key={`upkeep:${j.id}`}><a href={`#/upkeep?job=${encodeURIComponent(j.id)}`}><span aria-hidden="true">{j.emoji || '🔧'}</span> {j.title} · <span className={j.status === 'overdue' ? 'snap-overdue' : ''}>{dueLabel(j, today)}</span></a></li>
+          ))}</ul>}
+          {items.length === 0 ? (upkeep.length ? null : <p className="snap-empty">{t('Nothing due — all caught up.')}</p>) : (
+            <ul className="snap-list">
+              {items.map(i => {
+                const owner = i.memberId ? byId.get(i.memberId) : undefined
+                return <ItemRow key={i.id} i={i} today={today} close={noop} after={owner && <span className="board-avatars" aria-label={owner.name}><Avatar m={owner} /></span>} />
+              })}
+            </ul>
+          )}
+        </Card>}
+
+        {has('chores') && <Card title={t('Chores today')} area="chores" density={dense('chores')} foot={<RoutineHomeIndicator rows={routineRows} parent={parentDevice} />} link={rewards && <a className="board-card-link" href="#/rewards">🎁 {t('Rewards')}</a>}>
+          {(chores.length > 0 || goalsOnly.length > 0 || lateSlot.item || milestonesLink) && (
+            <ul className="snap-list">
+              {/* Rows FitBody counts, first in the list, so a tight card shows them whole or folds them into "+3 more", never cuts them. */}
+              {lateSlot.item && <li>{lateSlot.item.row}</li>}
+              {milestonesLink && <li>{milestonesLink}</li>}
+              {chores.map(c => {
+                const done = c.total - c.remaining
+                const name = c.name ?? t('Anyone')
+                const waiting = c.pending ? t('{n} waiting for OK', { n: c.pending }) : '' // ticked, not counted until a parent approves
+                const goal = rewards && c.memberId ? goalText(byId.get(c.memberId)) : null
+                return (
+                  <li key={c.memberId ?? 'anyone'}>
+                    <button className="snap-row board-chore" onClick={() => { location.hash = '#/chores' }} aria-label={[`${name}: ${c.remaining ? tn(c.total, '{left} of {n} chore left', '{left} of {n} chores left', { left: c.remaining }) : t('all chores done')}`, waiting, goal?.label].filter(Boolean).join(', ')}>
+                      <Avatar m={{ name, color: c.color ?? 'var(--bg)', avatar: c.avatar ?? '⭐', picture: c.memberId ? byId.get(c.memberId)?.picture : null }} />
+                      <span className="snap-main">
+                        <span className="snap-title">{name}</span>
+                        <span className="board-meter" aria-hidden="true"><span style={{ width: `${(done / c.total) * 100}%`, background: c.color ?? 'var(--accent)' }} /></span>
+                        {goal && <span className="snap-meta board-goal" aria-hidden="true">{goal.text}</span>}
+                      </span>
+                      <span className="board-chore-count" aria-hidden="true">{c.remaining ? t('{n} left', { n: c.remaining }) : '🎉'}{c.pending ? ` · ${c.pending} ⏳` : ''}</span>
+                    </button>
+                  </li>
+                )
+              })}
+              {goalsOnly.map(m => {
+                const goal = goalText(m)!
+                return (
+                  <li key={m.id}>
+                    <button className="snap-row board-chore" onClick={() => { location.hash = `#/rewards/${m.id}` }} aria-label={`${m.name}: ${goal.label}`}>
+                      <Avatar m={m} />
+                      <span className="snap-main" aria-hidden="true">
+                        <span className="snap-title">{m.name}</span>
+                        <span className="snap-meta board-goal">{goal.text}</span>
+                      </span>
+                    </button>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+          {chores.length === 0 && !goalsOnly.length && <p className="snap-empty">{t('No chores today.')}</p>}
+        </Card>}
+
+        {has('checklist') && checklist && (() => {
+          const done = checklist.itemCount - checklist.openCount, total = checklist.itemCount
+          return <Card title={t('Get stuff done')} area="checklist" density={dense('checklist')}>
+            <ul className="snap-list">
+              <li>
+                <button className="snap-row board-chore" onClick={() => setDoing(checklist.id)} aria-haspopup="dialog" aria-label={t('Get stuff done: {name}, {done} of {total} done', { name: checklist.name, done, total })}>
+                  <span className="board-avatar board-checklist-emoji" aria-hidden="true">{checklist.emoji || '📝'}</span>
+                  <span className="snap-main" aria-hidden="true">
+                    <span className="snap-title">{checklist.name} · {t('{done} of {total}', { done, total })}</span>
+                    <span className="board-meter"><span style={{ width: `${total ? done / total * 100 : 0}%`, background: checklist.color ?? 'var(--accent)' }} /></span>
+                  </span>
+                  <span className="board-chore-count" aria-hidden="true">{total && done === total ? '🎉' : t('Start ›')}</span>
+                </button>
+              </li>
+            </ul>
+          </Card>
+        })()}
+        {doing && <GetStuffDone listId={doing} onClose={() => { setDoing(null); setTick(n => n + 1) }} />}
+
+        {has('photo') && <PhotoCard area="photo" density={dense('photo')} />}
+
+        {tidbits.map((t, i) => t && has(tidbitAreas[i]) && (
+          <TidbitCard density={dense(tidbitAreas[i])} key={`${i}:${t.kind === 'trivia' ? t.question : t.text}`} tidbit={t} area={tidbitAreas[i]} title={own ? tidbitCardTitle(cards[i]) : undefined} heading={cards[i].sources.length > 1} />
+        ))}
+      </BoardGrid>
+    </div>
+  )
+}
+
+/** "🍿 Movie night 40 / 100" (or "Ready!" once they have enough) for someone saving for a reward. */
+function goalText(m: Member | undefined): { text: string; label: string } | null {
+  const g = m?.rewardGoal
+  if (!m || !g) return null
+  const name = g.emoji ? `${g.emoji} ${g.title}` : g.title
+  const ready = m.balance >= g.cost
+  return {
+    text: ready ? t('{name} · Ready!', { name }) : `${name} ${Math.max(0, m.balance)} / ${g.cost}`,
+    label: ready ? t('saving for {title}, has enough points', { title: g.title }) : tn(g.cost, 'saving for {title}, {has} of {n} point', 'saving for {title}, {has} of {n} points', { title: g.title, has: m.balance }),
+  }
+}
+
+/** `head`: the card's title when nothing else would say what it is (FitBody shows it once no row fits). */
+function TidbitBody({ trivia, fitKey, title, head, children }: { trivia: boolean; fitKey: string; title: string; head?: React.ReactNode; children: React.ReactNode }) {
+  if (trivia) return <div className="board-fit"><div className="board-tidbit-body board-trivia-body">{children}</div></div>
+  return <FitBody key={fitKey} title={title} rows=".board-tidbit-body > *" bodyClass="board-tidbit-body" head={head}>{children}</FitBody>
+}
+
+/** A quote / fact card. Trivia shows its question as tappable choices: a tap marks that guess
+ *  right or wrong and highlights the answer, and Try again resets it for the next person. Online
+ *  tidbits credit their source. With several cards each has a `title` from what it shows, shown
+ *  as a `heading` when the card mixes sources; `area` is its grid slot (tidbit, tidbit2, tidbit3). */
+function TidbitCard({ tidbit, area, title, heading, density }: { tidbit: Tidbit; area: string; title?: string; heading: boolean; density?: CardDensity }) {
+  const [guess, setGuess] = useState<string | null>(null) // resets with each tidbit: the parent keys the card by it
+  const key = tidbit.kind === 'trivia' ? tidbit.question : tidbit.text
+  const label = tidbit.kind === 'quote' ? t('Quote') : tidbit.kind === 'trivia' ? t('Trivia') : tidbit.kind === 'onthisday' ? t('On this day') : tidbit.kind === 'tip' ? t('Try this') : t('Did you know?')
+  return (
+    <section className={`board-card board-tidbit ${area === 'tidbit' ? '' : 'board-tidbit-extra'}${densityClass(density)}`} style={{ gridArea: area }} aria-label={title ?? label}>
+      {title && heading && <h3 className="snap-heading">{title}</h3>}{/* one source: its tag already says what it is */}
+      {/* Trivia keeps its answers on the card (answering happens right here), so it never trims rows
+          into a "+N more" sheet; when space is tight its body scrolls instead. */}
+      {/* Too small for even its first line, its tag goes with it: the title stays above "+1 more". */}
+      <TidbitBody trivia={tidbit.kind === 'trivia'} fitKey={key} title={title ?? label} head={!(title && heading) && <h3 className="snap-heading">{title ?? label}</h3>}>
+        {tidbit.kind === 'quote' && <blockquote><p>“{tidbit.text}”</p><footer>— {tidbit.by}</footer></blockquote>}
+        {tidbit.kind === 'fact' && <p><span className="board-tidbit-tag">💡 {t('Did you know?')}</span> {tidbit.text}</p>}
+        {tidbit.kind === 'tip' && <p><span className="board-tidbit-tag">🌱 {t('Try this')}</span> {tidbit.text}</p>}
+        {tidbit.kind === 'onthisday' && <>
+          <p><span className="board-tidbit-tag">{tidbit.type === 'holidays' ? `🎉 ${t('Today is')}` : tidbit.type === 'births' ? `🎂 ${tidbit.year ? t('Born on this day in {year}', { year: tidbit.year }) : t('Born on this day')}` : `📜 ${tidbit.year ? t('On this day in {year}', { year: tidbit.year }) : t('On this day')}`}</span> {tidbit.text}</p>
+          <p className="board-tidbit-source">{t('From Wikipedia')}</p>
+        </>}
+        {tidbit.kind === 'trivia' && <>
+          <p><span className="board-tidbit-tag">🧠 {t('Trivia')} · {tidbit.category}</span> {tidbit.question}</p>
+          <ul className="board-trivia-choices">
+            {tidbit.choices.map(c => (
+              <li key={c}>
+                <button type="button" disabled={guess !== null} onClick={() => setGuess(c)}
+                  className={guess === null ? '' : c === tidbit.answer ? 'correct' : c === guess ? 'wrong' : ''}>
+                  {guess !== null && c === tidbit.answer && <span aria-hidden="true">✓ </span>}
+                  {guess === c && c !== tidbit.answer && <span aria-hidden="true">✗ </span>}
+                  {c}
+                </button>
+              </li>
+            ))}
+          </ul>
+          <p className="board-tidbit-source" role="status">
+            {guess === null ? t('Tap an answer') : guess === tidbit.answer ? `🎉 ${t('That’s right!')}` : t('Not quite: it’s {answer}', { answer: tidbit.answer })} · {t('From Open Trivia DB')}
+          </p>
+          {guess !== null && <button className="btn btn-secondary" onClick={() => setGuess(null)}>{t('Try again')}</button>}
+        </>}
+      </TidbitBody>
+    </section>
+  )
+}
+
+/** One event: a bar in the member's color (stripes for several), time, title, avatars. */
+function EventLine({ e, tz, byId, onTap, past }: { e: SnapshotEvent; tz: string; byId: Map<string, Member>; onTap: (e: EventInstance) => void; past?: boolean }) {
+  const who = e.memberIds.map(id => byId.get(id)).filter((m): m is Member => !!m)
+  const bar = who.length > 1
+    ? `linear-gradient(${who.map((m, i) => `${m.color} ${(i * 100) / who.length}% ${((i + 1) * 100) / who.length}%`).join(', ')})`
+    : who[0]?.color ?? e.color
+  const when = e.allDay ? t('All day') : formatTime(e.start, tz)
+  // Its category's emoji, as on Calendar, so a category-colored event there (⚽ Sports, green) reads
+  // as the same one here, where its bar is in the person's color.
+  const emoji = useApp().categories.find(c => c.id === e.categoryId)?.emoji
+  return (
+    <li>
+      <button className={`snap-row board-event ${past ? 'past' : ''}${e.busy === false ? ' ev-free-row' : ''}`} onClick={() => onTap(e)}
+        aria-label={[`${when} ${e.title}`, e.busy === false && t('free'), new Intl.ListFormat(intlLocale()).format(who.map(m => m.name)), past && t('finished')].filter(Boolean).join(', ')}>
+        <span className="board-bar" style={{ background: bar }} aria-hidden="true" />
+        <span className="snap-main" aria-hidden="true">
+          <span className="board-when">{when}</span>
+          <span className="snap-title">{e.busy === false && <span className="ev-free-mark">{t('Free ·')}</span>}{emoji && !e.title.startsWith(emoji) && `${emoji} `}{e.title}</span>
+          {(leadOf(e) || e.location) && <span className="snap-meta">{[leadText(e, t => formatTime(t, tz)), e.location && `📍 ${e.location.split('\n')[0]}`].filter(Boolean).join(' · ')}</span>}
+        </span>
+        {who.length > 0 && <span className="board-avatars" aria-hidden="true">{who.map(m => <Avatar key={m.id} m={m} />)}</span>}
+      </button>
+    </li>
+  )
+}
+
+/** A chore with a start time or a timer on Today, like an event: "4:00 PM · 20 min", "🎹 Practice
+ *  piano", whose it is, and Start for its timer (ChoreTimer.tsx). Without a timer it opens the Chores tab. */
+/** A chore on Today: one with a start time or timer among the events, or (`filler`) another of today's
+ *  chores or schoolwork in room that's left. Schoolwork opens School. */
+function ChoreLine({ c, who, filler }: { c: TimedChore; who?: Member; filler?: boolean }) {
+  const late = isLate(c.dueTime, new Date().toTimeString().slice(0, 5))
+  const when = [c.dueTime ? (late ? t('{time} (late)', { time: formatTime(c.dueTime) }) : formatTime(c.dueTime)) : c.school ? t('Schoolwork') : filler ? t('Chore') : t('Today'), c.timerMinutes && durationLabel(c.timerMinutes)].filter(Boolean).join(' · ')
+  const main = <>
+    <span className="board-bar" style={{ background: who?.color ?? 'var(--border)' }} aria-hidden="true" />
+    <span className="snap-main" aria-hidden="true">
+      <span className="board-when">{when}</span>
+      <span className="snap-title">{c.emoji && <span>{c.emoji}</span>}{c.title}</span>
+    </span>
+    {who && <span className="board-avatars" aria-hidden="true"><Avatar m={who} /></span>}
+  </>
+  const label = (c.school ? t('Schoolwork: {details}', { details: [c.dueTime && formatTime(c.dueTime), late && t('late'), c.title, c.timerMinutes && t('{time} timer', { time: durationLabel(c.timerMinutes) }), who?.name ?? (!c.memberId && t('anyone'))].filter(Boolean).join(', ') }) : t('Chore: {details}', { details: [c.dueTime && formatTime(c.dueTime), late && t('late'), c.title, c.timerMinutes && t('{time} timer', { time: durationLabel(c.timerMinutes) }), who?.name ?? (!c.memberId && t('anyone'))].filter(Boolean).join(', ') }))
+  if (!c.timerMinutes) return <li className={filler ? 'board-filler' : undefined}><a className="snap-row board-event board-chore-line" href={c.school ? '#/school' : '#/chores'} aria-label={label}>{main}</a></li>
+  return (
+    <li className={filler ? 'board-filler' : undefined}><div className="snap-row board-event board-chore-line" role="group" aria-label={label}>
+      {main}
+      <ChoreTimerButton chore={c} who={who?.name} />
+    </div></li>
+  )
+}
+
+/** The screensaver's pictures, a new one every minute: this display's sources, or if none are picked
+ * the family's own (Google Photos and family photos; nature photos until there are some). */
+function PhotoCard({ area, density }: { area: string; density?: CardDensity }) {
+  const device = useDeviceAppearance()
+  const { refreshTick, settings } = useApp()
+  const [hasPhotos, setHasPhotos] = useState(false)
+  const nightPicks = nightFieldsFor(device, settings.nightLook).saverSources ?? [] // this screen's Night screen, or the family's
+  const picked = nightPicks.length > 0
+  useEffect(() => { if (!picked) api.getPhotoQuota().then(q => setHasPhotos(q.count - (q.memoryPhotos ?? 0) > 0)).catch(() => {}) }, [picked, refreshTick])
+  const { pics, failed } = useSlideshowPictures(boardSources(nightPicks, { photos: settings.features.photos, paint: settings.features.paint, googlePhotos: settings.googlePhotos, photoFolder: settings.photoFolder }, hasPhotos), 60)
+  const current = pics[pics.length - 1]
+  return (
+    <section style={{ gridArea: area }} className={`board-card board-photo${densityClass(density)}`} aria-label={t('Picture')}>
+      {!failed && current ? (
+        <>
+          {/* The whole picture, uncropped, over a blurred, cropped copy of itself so the leftover space
+              isn't empty bars; one far off the card's shape fills it and pans instead (fitPicture). */}
+          {pics.map(p => (
+            <div key={p.key} className="board-photo-frame">
+              <img className="board-photo-fill" src={p.src} alt="" aria-hidden="true" />
+              <img className="board-photo-img" src={p.src} alt={p.caption ?? ''} onLoad={e => fitPicture(e.currentTarget)} />
+            </div>
+          ))}
+          {/* The same caption the Night screen shows under its clock; the image's alt already reads it. */}
+          {current.caption && <div key={current.key} className="board-caption" aria-hidden="true"><span>{current.caption}</span></div>}
+        </>
+      ) : <div className="board-photo-empty" aria-hidden="true">🖼️</div>}
+    </section>
+  )
+}
