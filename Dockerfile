@@ -1,4 +1,4 @@
-FROM node:24-slim AS web
+FROM node:25-slim AS web
 WORKDIR /app/web
 COPY web/package*.json ./
 RUN npm ci
@@ -7,7 +7,7 @@ COPY web/ ./
 COPY server/src/event-activity-plan.ts server/src/nudges.ts server/src/chore-goal.ts server/src/routine-websites.ts server/src/routine-chores.ts server/src/travel-context.ts server/src/kit-balances.ts server/src/recipe-tag-suggestions.ts /app/server/src/
 RUN npm run build
 
-FROM node:24-slim
+FROM node:25-slim
 ENV NODE_ENV=production DATA_DIR=/data PORT=8080
 WORKDIR /app/server
 COPY server/package*.json ./
